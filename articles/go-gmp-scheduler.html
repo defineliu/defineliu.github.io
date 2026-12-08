@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Go 的 GMP 调度架构</title>
+  <link rel="stylesheet" href="../style.css">
+</head>
+<body>
+  <main class="container article">
+    <header>
+      <h1>Go 的 GMP 调度架构</h1>
+      <p class="subtitle">2026-02</p>
+    </header>
+
+    <p>Go 有一句著名的宣传语："一个 goroutine 很轻量，开几十万个都行"。支撑这句话的，是 Go 运行时（runtime）自带的 GMP 调度器。这篇文章从机制上讲清楚它是什么、为什么要这么设计。</p>
+
+    <p>本文引用的源码位置基于写作时（2026-02）的 Go master 分支，行号会随版本漂移，但结构多年稳定。文中的数字我都核对过源码，没有核对过的地方会明确标注。</p>
+
+    <h2>G、M、P 是什么</h2>
+
+    <p>三个结构体都定义在 <code>src/runtime/runtime2.go</code> 里：</p>
+
+    <ul>
+      <li><strong>G（goroutine）</strong>：一个并发任务，含栈、状态、程序计数器。<code>type g struct</code></li>
+      <li><strong>M（machine）</strong>：一个操作系统线程，真正执行代码的东西。<code>type m struct</code></li>
+      <li><strong>P（processor）</strong>：逻辑处理器，不是 CPU，而是一张"执行 Go 代码的许可证"。M 必须先拿到 P 才能跑 G。<code>type p struct</code></li>
+    </ul>
+
+    <p>三者关系一句话：M 绑定一个 P，从队列里取 G 来执行。</p>
+
+    <h2>为什么要多加一层 P</h2>
+
+    <p>Go 早期（1.0 时代）的调度器只有 M 和 G，所有 M 从一个带全局锁的队列取任务。结果就是：多核机器上，线程越多，锁竞争越凶，调度反而越慢。</p>
+
+    <p>Dmitry Vyukov 在 2012 年的《Scalable Go Scheduler Design Doc》里提出了加 P 的方案，Go 1.1 落地。P 解决三件事：</p>
+
+    <ul>
+      <li><strong>减少锁竞争</strong>：每个 P 有自己的本地运行队列，取任务大多数时候不用碰全局锁；</li>
+      <li><strong>限制并行度</strong>：P 的数量就是 <code>GOMAXPROCS</code>，同时执行 Go 代码的线程数被它卡住（见 <code>proc.go</code> 的 <code>defaultGOMAXPROCS</code>，默认与 <code>NumCPU</code> 挂钩；较新的 Go 版本还会参考容器的 CPU 配额——具体从哪个版本开始我印象中是 1.25，这一点建议以官方发布说明为准）；</li>
+      <li><strong>局部性</strong>：一个 G 的状态（栈、缓存）跟着 P 走，而不是跟着昂贵的 M 走。</li>
+    </ul>
+
+    <h2>队列怎么排：本地 → 全局 → 偷</h2>
+
+    <p>G 的来源有三条路，调度器按优先级逐个找：</p>
+
+    <ol>
+      <li><strong>P 的本地队列</strong>：固定长度 256（<code>runtime2.go</code> 中 <code>runq [256]guintptr</code>），新 goroutine 优先放这里，无锁、快；</li>
+      <li><strong>全局队列</strong>：挂在 <code>schedt</code> 上，有锁。为了不让全局队列里的任务被饿死，调度循环每 61 个调度 tick 会强制检查一次全局队列（<code>proc.go</code> 中 <code>pp.schedtick%61 == 0</code> 那一行）；</li>
+      <li><strong>偷（work stealing）</strong>：本地和全局都空了，就随机挑别的 P，从它队列里偷走一半任务（<code>proc.go</code> 的 <code>runqsteal</code>/<code>runqgrab</code>）。偷一半而不是偷一个，是为了一次代价换回一批工作。</li>
+    </ol>
+
+    <p>另外网络 I/O 有专门的 <strong>netpoller</strong>：一个 G 等网络数据时不会被绑死在 M 上，数据到了再被唤醒入队。所以"百万连接"的场景不会占用百万个线程。</p>
+
+    <h2>阻塞了怎么办</h2>
+
+    <p>调度器真正的难点不在排队，而在"卡住"。GMP 对两类阻塞的处理不同：</p>
+
+    <p><strong>G 阻塞在系统调用上</strong>：M 陷进内核后没法自己退出，这时后台有一个 <code>sysmon</code> 监控线程定期巡检（sysmon 本身不需要 P）。如果某个 M 在系统调用里停留过久、而它的 P 队列里还有活儿，sysmon 会把 P 抽走交给别的 M（<code>proc.go</code> 的 <code>retake</code> 逻辑，相关判断里有 10ms 的时间阈值）。系统调用返回后，原来的 M 会尝试重新找 P，找不到就休眠。这就是"M 被系统调用拖住了，但不拖累别人"。</p>
+
+    <p><strong>G 运行太久不放手</strong>：每个 G 有 10ms 的时间片（<code>proc.go</code> 中 <code>forcePreemptNS = 10 * 1000 * 1000</code>）。超时后 G 被打上抢占标记，在函数调用插入的检查点处让出。Go 1.14 之后进一步实现了基于信号的异步抢占，纯计算的死循环也能被抢下来。</p>
+
+    <h2>一张图总结</h2>
+
+    <p>把流程串起来：</p>
+
+    <pre><code>M ──必须持有──▶ P ──按优先级取──▶ G
+                 │                 │
+                 ├─ 本地队列（256，无锁）
+                 ├─ 全局队列（61 tick 强制检查）
+                 ├─ 偷别的 P 的一半
+                 └─ netpoller（网络就绪的 G）
+
+阻塞处理：
+  G 卡在系统调用 → sysmon 把 P 抽走给别人
+  G 跑满 10ms   → 打标记，在检查点/信号处被抢占</code></pre>
+
+    <h2>结语</h2>
+
+    <p>GMP 的设计思路可以浓缩成三句话：用 P 做无锁的调度单元，用偷任务保证负载均衡，用 sysmon 和时间片兜住各种阻塞和贪婪。理解了这三点，再去读 <code>proc.go</code> 里几千行的调度循环，会顺很多。</p>
+
+    <p><strong>参考资料</strong>（均为可指名的公开来源）：</p>
+
+    <ul>
+      <li>Go 源码：<code>src/runtime/runtime2.go</code>、<code>src/runtime/proc.go</code>（golang/go 仓库，2026-02 master 分支）</li>
+      <li>Dmitry Vyukov, <em>Scalable Go Scheduler Design Doc</em>（2012，golang/go 仓库 docs/ 目录）</li>
+    </ul>
+
+    <a class="back" href="../index.html">← 返回首页</a>
+  </main>
+</body>
+</html>
