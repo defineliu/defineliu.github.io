@@ -3,88 +3,141 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Go 的 GMP 调度架构</title>
+  <title>深入 Go 的 GMP 调度器：沿着 proc.go 读一遍</title>
   <link rel="stylesheet" href="../style.css">
 </head>
 <body>
   <main class="container article">
     <header>
-      <h1>Go 的 GMP 调度架构</h1>
+      <h1>深入 Go 的 GMP 调度器：沿着 proc.go 读一遍</h1>
       <p class="subtitle">2026-12-08</p>
     </header>
 
-    <p>Go 有一句著名的宣传语："一个 goroutine 很轻量，开几十万个都行"。支撑这句话的，是 Go 运行时（runtime）自带的 GMP 调度器。这篇文章从机制上讲清楚它是什么、为什么要这么设计。</p>
+    <p>网上讲 GMP 的文章大多长一个样：G 是 goroutine，M 是线程，P 是逻辑处理器，配一张三角形关系图，结束。这种讲法的问题是，它解释了三个名词，却没解释任何设计——为什么非要三个角色？两个不行吗？<code>runq</code> 为什么恰好是 256？为什么每隔 61 次 tick 才看一眼全局队列？这些数字背后才是这个调度器真正花心思的地方。</p>
 
-    <p>本文引用的源码位置基于写作时（2026-12）的 Go master 分支，行号会随版本漂移，但结构多年稳定。文中的数字我都核对过源码，没有核对过的地方会明确标注。</p>
+    <p>这篇文章换个读法：不画关系图，直接顺着 <code>src/runtime/proc.go</code> 和 <code>runtime2.go</code> 的源码走。所有引用基于 2026-12 的 Go master 分支，行号会随版本漂移，函数名基本不会。文中每个数字我都对着源码核过；个别我没核实的印象，会在原地标出来。</p>
 
-    <h2>G、M、P 是什么</h2>
+    <h2>先回答"为什么是三个角色"</h2>
 
-    <p>三个结构体都定义在 <code>src/runtime/runtime2.go</code> 里：</p>
+    <p>Go 1.0 的调度器确实只有两个：M 和 G。所有 M 从一个由全局锁保护的队列里取 G。这个设计在多核机器上的表现很差——Dmitry Vyukov 在 2012 年的《Scalable Go Scheduler Design Doc》里点名了几个问题，其中最致命的一个是：由于系统调用会占住 M，经常出现"大量 M 被阻塞、少量 M 背着全部 G 的调度压力"的局面，而且每一次取任务都要抢同一把锁。</p>
+
+    <p>设计文档给出的方案是引入 P。这个决策的正确性今天看很显然，但值得想清楚 P 到底买来了什么，因为它同时买了三样东西：</p>
+
+    <p><strong>第一，一把"能跑 Go 代码"的许可证。</strong>并行执行 Go 代码的线程数被 P 的数量（也就是 <code>GOMAXPROCS</code>）硬性卡住。这解决的是 Vyukov 文档里说的另一个问题：如果任由 M 数量膨胀，每个 M 都可能在 GC stop-the-world 时被要求停下，成本随 M 数量线性增长。卡住 P，M 就有了上限。</p>
+
+    <p><strong>第二，一份无锁的调度状态。</strong>P 的本地队列 <code>runq</code> 只有持有它的 M 会写尾部，读写之间用 acquire/release 原子操作配对（<code>runqput</code> 里能看到 <code>atomic.LoadAcq</code> / <code>atomic.StoreRel</code>，proc.go:7596 起）。调度热路径上几乎不碰全局锁。</p>
+
+    <p><strong>第三，一套可以随 P 迁移的缓存。</strong>timers、mcache、gFree 列表都挂在 P 上。M 很贵（内核线程，阻塞、恢复都要过内核），P 很便宜（纯内存结构）。把"调度的家"安在 P 上，M 就变成可以随时替换的苦力。</p>
+
+    <p>P 的结构体在 <code>runtime2.go:897</code> 附近，先把核心几行抄下来：</p>
+
+    <pre><code>runqhead uint32
+runqtail uint32
+runq     [256]guintptr
+runnext  guintptr</code></pre>
+
+    <p>三行就是一个小型环形队列（256 格，<code>t-h</code> 算长度，取模下标），外加一个特殊的 <code>runnext</code>。下面两个小节分别讲它们。</p>
+
+    <h2>runnext：一个格子换来的延迟优化</h2>
+
+    <p><code>runnext</code> 的注释（runtime2.go:901 起）值得完整读一遍，大意是：如果当前正在运行的 G 把另一个 G 唤醒了（ready'd），这个被唤醒的 G 就放进 <code>runnext</code>，<strong>下一个就跑它，并且继承当前 G 时间片的剩余部分</strong>。理由是：如果一组 G 处在"通信-等待"的循环里（比如生产者-消费者互相唤醒），把它们当成一个整体调度，可以消掉"唤醒的 G 排到 256 格队列末尾"带来的延迟。</p>
+
+    <p>实现只有一次 CAS（proc.go:7596 的 <code>runqput</code>）：新 G 抢占 <code>runnext</code> 槽位，<strong>被挤出来的旧 <code>runnext</code> 掉到环形队列尾部</strong>。不会丢，只是降级。</p>
+
+    <p>但这个设计有个天然的隐患：<code>runnext</code> 让"互相唤醒的 G 对"始终插队，那这对 G 会不会永远霸占 CPU，饿死队列里的其他 G？runtime 对此有个非常直接的回答，写在 <code>runqput</code> 的开头：</p>
+
+    <pre><code>if !haveSysmon &amp;&amp; next {
+    // A runnext goroutine shares the same time slice as the
+    // current goroutine (inheritTime from runqget). To prevent a
+    // ping-pong pair of goroutines from starving all others, we
+    // depend on sysmon to preempt "long-running goroutines". That
+    // is, any set of goroutines sharing the same time slice.
+    //
+    // If there is no sysmon, we must avoid runnext entirely
+    // or risk starvation.
+    next = false
+}</code></pre>
+
+    <p>翻译一下：<code>runnext</code> 的公平性保证不是靠队列自己，而是<strong>靠 sysmon 的时间片抢占兜底</strong>。互相插队的 G 们共享同一个时间片，时间片耗尽 sysmon 就来收割。所以 <code>runnext</code> 这个优化和 sysmon 机制是绑定的——如果某个环境没有 sysmon（比如某些嵌入式配置），runtime 宁愿放弃这个优化，直接走普通队列。读源码读到这种"机制之间的依赖关系被显式写成 if"的地方，比看十张架构图都有收获。</p>
+
+    <h2>队列满了不是丢一个，是甩一半</h2>
+
+    <p>本地队列 256 格塞满之后会发生什么？<code>runqputslow</code>（proc.go:7642）的答案是：把本地队列的<strong>一半加新来的这一个</strong>打包，一起搬到全局队列：</p>
+
+    <pre><code>var batch [len(pp.runq)/2 + 1]*g</code></pre>
+
+    <p>为什么不是只把装不下的那一个扔进全局队列？两个原因。其一，一次全局锁的代价要摊给一批 G 才划算；其二，全局队列里有点存货，别的 P 在偷任务失败后才会去全局队列看一眼——如果全局队列常年是空的，偷不到活的 P 只能睡眠，等新 G 诞生再被唤醒，来回开销更大。甩一半，既是摊销，也是给别的 P 备粮。</p>
+
+    <h2>找活干：findRunnable 的完整顺序</h2>
+
+    <p>调度主循环 <code>schedule()</code>（proc.go:4198）本身很短，核心就是一句 <code>gp, inheritTime, tryWakeP := findRunnable()</code>。真正的心思全在 <code>findRunnable</code>（proc.go:3450）里——这个函数七百多行，把"一个 P 手上没活干了"之后的完整决策链写成了一个顺序下降的流程。按源码顺序，它依次尝试：</p>
+
+    <p><strong>trace reader 和 GC worker。</strong>在一切用户 G 之前，如果 tracing 或 GC 的并发标记需要人手，优先派发（<code>gcBlackenEnabled != 0</code> 分支）。调度器是服务于整个运行时的，GC 的标记 worker 优先级高于业务 goroutine，这是很多人不知道的事实。</p>
+
+    <p><strong>61 tick 的公平性检查。</strong></p>
+
+    <pre><code>// Check the global runnable queue once in a while to ensure fairness.
+// Otherwise two goroutines can completely occupy the local runqueue
+// by constantly respawning each other.
+if pp.schedtick%61 == 0 &amp;&amp; !sched.runq.empty() {</code></pre>
+
+    <p>注释把动机写得很明白：如果一对互相唤醒的 G 一直在本地队列里重新入队，本地队列永远有活，全局队列里的 G 就可能被无限期搁置。所以每 61 个调度 tick 强制看一眼全局队列。为什么是 61？源码没有解释为什么恰好是 61（素数、间隔足够大、又不会稀疏到失去意义，是我基于注释的推测）；这个检查本身的行为是确定的。</p>
+
+    <p><strong>本地队列，然后全局队列。</strong>注意从全局队列取的时候不是取一个：<code>globrunqgetbatch(int32(len(pp.runq)) / 2)</code>——按本地队列剩余空间取一批回来，剩下的一次锁换来的 G 存进本地。逻辑和前面"甩一半"对称：跨队列搬运永远按批进行。</p>
+
+    <p><strong>非阻塞 netpoll。</strong>在去偷别人的任务之前，先看一眼网络轮询器有没有就绪的 G。这里有个容易忽略的细节：为避免多核机器上所有 P 同时调 <code>netpoll</code> 打到内核，同一时刻只允许一个线程做这次非阻塞轮询（<code>sched.pollingNet.Swap(1) == 0</code> 那个 CAS）。</p>
+
+    <p><strong>偷（work stealing）。</strong>前面全落空，就进入偷窃循环：以随机顺序遍历所有 P，对每个受害者调用 <code>runqsteal</code>——从对方队列头部一次性拿走<strong>一半</strong>（<code>runqgrab</code>，proc.go:7780）。偷一半和"甩一半"是同一个思路的两面：批量搬运摊销成本。另外偷的时候还会顺手考虑受害者的 <code>runnext</code> 和定时器（<code>stealTimersOrRunNextG</code> 参数）。</p>
+
+    <p><strong>阻塞 netpoll，然后睡觉。</strong>偷完还是空，就做一次带超时的阻塞 netpoll 等网络事件；再不行就 <code>stopm()</code> 把自己停掉睡大觉。睡着的 M 不会被轮询——有活的时候是别人来叫醒它（<code>wakep</code> / <code>startm</code>），这比自旋轮询省电，代价是唤醒路径上有几层状态机（spinning 计数、<code>nmspinning</code>），这也是 <code>findRunnable</code> 这么长的原因：它要同时维护"谁在睡觉、谁在假装找活（spinning）、什么时候该叫醒谁"这本账。</p>
+
+    <h2>G 阻塞的两种命运</h2>
+
+    <p>调度器的难点从来不是排队，是"卡住"。GMP 里卡住分两种情况，机制完全不同。</p>
+
+    <p><strong>第一种：G 陷进系统调用，M 跟着陷进去。</strong>M 进了内核就没法自己退出来调度，P 还被它攥着。此时后台的 <code>sysmon</code>（proc.go:6595，跑在<strong>不需要 P 的独立线程</strong>上）定期巡检，对每个 P 调 <code>retake</code>（proc.go:6739）。retake 对系统调用中的 P 有两道判断，源码写得很谨慎：</p>
+
+    <pre><code>// Retake the P if it's there for more than 1 sysmon tick (at least 20us).
+if syst := int64(pp.syscalltick); !sysretake &amp;&amp; int64(pd.syscalltick) != syst { ... }
+
+// On the one hand we don't want to retake Ps if there is no other work to do,
+// but on the other hand we want to retake them eventually
+// because they can prevent the sysmon thread from deep sleep.
+if runqempty(pp) &amp;&amp; sched.nmspinning.Load()+sched.npidle.Load() &gt; 0 &amp;&amp; pd.syscallwhen+10*1000*1000 &gt; now {
+    // 不抢
+}</code></pre>
+
+    <p>读这段的条件组合能读出设计者的纠结：<strong>队列空着、且系统里还有空闲的 M 和 P 顶着，并且停留没超过 10ms——那就先不抢</strong>。抢回来也是闲着，反而打扰一个可能马上就要返回的系统调用。反过来，只要 P 队列里有活儿，或者系统里没有闲置运力了，就立刻 <code>handoffp</code> 把 P 移交给别的 M。系统调用返回时，原来的 M 在 <code>exitsyscall</code> 里尝试重新抓一个 P，抓不到就自己睡。整个设计的目标是：系统调用慢，但系统里其他部分不能跟着慢。</p>
+
+    <p><strong>第二种：G 长时间纯计算，不放权。</strong>每个 G 的时间片是 10ms（<code>forcePreemptNS = 10 * 1000 * 1000</code>，proc.go:6737）。超时后 sysmon 给 G 打抢占标记，接下来的实现是 GMP 里我最喜欢的一个技巧：抢占不是发通知，而是<strong>把 G 的栈溢出检查阈值改写成一个特殊值</strong>（<code>g.stackguard0 = stackPreempt</code>，见 <code>g</code> 结构体开头那行注释："It is stack.lo+StackGuard normally, but can be StackPreempt to trigger a preemption"）。G 下一次调用任何函数，栈增长检查必然触发，runtime 顺势把它切换出去。用户代码对这一切无感知。</p>
+
+    <p>这个技巧的软肋是：如果 G 是个不调用任何函数的死循环（比如 <code>for {}</code>），栈检查永远不会执行，抢占标记就永远兑现不了。Go 1.14 的异步抢占补上了这个洞：sysmon 对超时的 G 直接由 <code>preemptM</code> 给运行它的线程发信号，信号处理函数把 G 打断。选的信号是 <code>SIGURG</code>——<code>signal_unix.go:74</code> 一行写死：<code>const sigPreempt = _SIGURG</code>。选它的理由（这个信号默认行为无害、极少被调试和性能工具占用）在 runtime 的异步抢占提案里有正式论述，细节我建议直接读提案原文，那段属于"我读过但不想凭记忆转述"的内容。</p>
+
+    <h2>自己验证一遍</h2>
+
+    <p>以上所有机制都可以不写一行 C，直接观察。给任何 Go 程序设上：</p>
+
+    <pre><code>GODEBUG=schedtrace=1000 ./your-program</code></pre>
+
+    <p>每秒输出一行调度器快照，格式由 <code>proc.go:7017</code> 的 <code>schedtrace</code> 函数决定：</p>
+
+    <pre><code>SCHED 1003ms: gomaxprocs=8 idleprocs=6 threads=11 spinningthreads=0
+ needspinning=0 idlethreads=7 runqueue=0 [ 2 0 0 0 0 0 0 0 ]</code></pre>
+
+    <p>（这一行是照着 print 语句的参数顺序拼的示意，字段含义对应关系可直接对照源码；不同程序不同时刻的数值当然不同。）<code>runqueue=0</code> 是全局队列长度，方括号里是每个 P 本地队列的长度。拿它跑一个"开 100 个 goroutine 各自死循环"的小程序，你会看到 idleprocs 掉到 0、本地队列增长、偶尔全局队列冒出几个——前面讲的"甩一半"，就直接发生在你眼前。想看更细的字段（每个 P 的 schedtick、syscalltick、timers 长度），加 <code>scheddetail=1</code>。</p>
+
+    <h2>写给想继续读源码的人</h2>
+
+    <p>最后几条读法建议，少走弯路：</p>
+
+    <p>入口是 <code>schedule() → findRunnable() → execute()</code> 这条主链，<code>proc.go</code> 里其他几千行（GC、cgocallback、lockedm 处理）都是从这条链上分出去的支线，别按文件顺序读。<code>casgstatus</code> 那一串 <code>_Gxxx</code> 常量是贯穿全文的状态机，遇到看不懂的分支先查当前 G 处于哪个状态。还有一个反直觉的点：<code>findRunnable</code> 七百多行不是因为它啰嗦，而是因为"找活"的每一个失败分支都要处理 spinning 计数、锁和 GC 协作点——这部分没有捷径，只能读。</p>
+
+    <p><strong>参考资料</strong>（可指名的公开来源）：</p>
 
     <ul>
-      <li><strong>G（goroutine）</strong>：一个并发任务，含栈、状态、程序计数器。<code>type g struct</code></li>
-      <li><strong>M（machine）</strong>：一个操作系统线程，真正执行代码的东西。<code>type m struct</code></li>
-      <li><strong>P（processor）</strong>：逻辑处理器，不是 CPU，而是一张"执行 Go 代码的许可证"。M 必须先拿到 P 才能跑 G。<code>type p struct</code></li>
-    </ul>
-
-    <p>三者关系一句话：M 绑定一个 P，从队列里取 G 来执行。</p>
-
-    <h2>为什么要多加一层 P</h2>
-
-    <p>Go 早期（1.0 时代）的调度器只有 M 和 G，所有 M 从一个带全局锁的队列取任务。结果就是：多核机器上，线程越多，锁竞争越凶，调度反而越慢。</p>
-
-    <p>Dmitry Vyukov 在 2012 年的《Scalable Go Scheduler Design Doc》里提出了加 P 的方案，Go 1.1 落地。P 解决三件事：</p>
-
-    <ul>
-      <li><strong>减少锁竞争</strong>：每个 P 有自己的本地运行队列，取任务大多数时候不用碰全局锁；</li>
-      <li><strong>限制并行度</strong>：P 的数量就是 <code>GOMAXPROCS</code>，同时执行 Go 代码的线程数被它卡住（见 <code>proc.go</code> 的 <code>defaultGOMAXPROCS</code>，默认与 <code>NumCPU</code> 挂钩；较新的 Go 版本还会参考容器的 CPU 配额——具体从哪个版本开始我印象中是 1.25，这一点建议以官方发布说明为准）；</li>
-      <li><strong>局部性</strong>：一个 G 的状态（栈、缓存）跟着 P 走，而不是跟着昂贵的 M 走。</li>
-    </ul>
-
-    <h2>队列怎么排：本地 → 全局 → 偷</h2>
-
-    <p>G 的来源有三条路，调度器按优先级逐个找：</p>
-
-    <ol>
-      <li><strong>P 的本地队列</strong>：固定长度 256（<code>runtime2.go</code> 中 <code>runq [256]guintptr</code>），新 goroutine 优先放这里，无锁、快；</li>
-      <li><strong>全局队列</strong>：挂在 <code>schedt</code> 上，有锁。为了不让全局队列里的任务被饿死，调度循环每 61 个调度 tick 会强制检查一次全局队列（<code>proc.go</code> 中 <code>pp.schedtick%61 == 0</code> 那一行）；</li>
-      <li><strong>偷（work stealing）</strong>：本地和全局都空了，就随机挑别的 P，从它队列里偷走一半任务（<code>proc.go</code> 的 <code>runqsteal</code>/<code>runqgrab</code>）。偷一半而不是偷一个，是为了一次代价换回一批工作。</li>
-    </ol>
-
-    <p>另外网络 I/O 有专门的 <strong>netpoller</strong>：一个 G 等网络数据时不会被绑死在 M 上，数据到了再被唤醒入队。所以"百万连接"的场景不会占用百万个线程。</p>
-
-    <h2>阻塞了怎么办</h2>
-
-    <p>调度器真正的难点不在排队，而在"卡住"。GMP 对两类阻塞的处理不同：</p>
-
-    <p><strong>G 阻塞在系统调用上</strong>：M 陷进内核后没法自己退出，这时后台有一个 <code>sysmon</code> 监控线程定期巡检（sysmon 本身不需要 P）。如果某个 M 在系统调用里停留过久、而它的 P 队列里还有活儿，sysmon 会把 P 抽走交给别的 M（<code>proc.go</code> 的 <code>retake</code> 逻辑，相关判断里有 10ms 的时间阈值）。系统调用返回后，原来的 M 会尝试重新找 P，找不到就休眠。这就是"M 被系统调用拖住了，但不拖累别人"。</p>
-
-    <p><strong>G 运行太久不放手</strong>：每个 G 有 10ms 的时间片（<code>proc.go</code> 中 <code>forcePreemptNS = 10 * 1000 * 1000</code>）。超时后 G 被打上抢占标记，在函数调用插入的检查点处让出。Go 1.14 之后进一步实现了基于信号的异步抢占，纯计算的死循环也能被抢下来。</p>
-
-    <h2>一张图总结</h2>
-
-    <p>把流程串起来：</p>
-
-    <pre><code>M ──必须持有──▶ P ──按优先级取──▶ G
-                 │                 │
-                 ├─ 本地队列（256，无锁）
-                 ├─ 全局队列（61 tick 强制检查）
-                 ├─ 偷别的 P 的一半
-                 └─ netpoller（网络就绪的 G）
-
-阻塞处理：
-  G 卡在系统调用 → sysmon 把 P 抽走给别人
-  G 跑满 10ms   → 打标记，在检查点/信号处被抢占</code></pre>
-
-    <h2>结语</h2>
-
-    <p>GMP 的设计思路可以浓缩成三句话：用 P 做无锁的调度单元，用偷任务保证负载均衡，用 sysmon 和时间片兜住各种阻塞和贪婪。理解了这三点，再去读 <code>proc.go</code> 里几千行的调度循环，会顺很多。</p>
-
-    <p><strong>参考资料</strong>（均为可指名的公开来源）：</p>
-
-    <ul>
-      <li>Go 源码：<code>src/runtime/runtime2.go</code>、<code>src/runtime/proc.go</code>（golang/go 仓库，2026-02 master 分支）</li>
-      <li>Dmitry Vyukov, <em>Scalable Go Scheduler Design Doc</em>（2012，golang/go 仓库 docs/ 目录）</li>
+      <li>Go 源码：golang/go 仓库 <code>src/runtime/proc.go</code>、<code>runtime2.go</code>、<code>signal_unix.go</code>、<code>extern.go</code>（2026-12 master 分支，文中行号以此为准）</li>
+      <li>Dmitry Vyukov, <em>Scalable Go Scheduler Design Doc</em>（2012，golang/go 仓库）</li>
+      <li>Go 1.14 Release Notes（异步抢占）</li>
     </ul>
 
     <a class="back" href="../index.html">← 返回首页</a>
