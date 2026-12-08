@@ -1,0 +1,87 @@
+/* 极简风格 */
+* { margin: 0; padding: 0; box-sizing: border-box; }
+
+body {
+  font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+  line-height: 1.7;
+  color: #24292f;
+  background: #ffffff;
+}
+
+.container {
+  max-width: 720px;
+  margin: 0 auto;
+  padding: 48px 20px;
+}
+
+header h1 {
+  font-size: 28px;
+  font-weight: 700;
+}
+
+.subtitle {
+  color: #6e7781;
+  margin-top: 6px;
+}
+
+.posts {
+  margin-top: 40px;
+}
+
+.post-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  padding: 14px 0;
+  border-bottom: 1px solid #eaeef2;
+}
+
+.post-item a {
+  color: #0969da;
+  text-decoration: none;
+}
+
+.post-item a:hover {
+  text-decoration: underline;
+}
+
+.post-item time {
+  color: #6e7781;
+  font-size: 14px;
+  white-space: nowrap;
+  margin-left: 16px;
+}
+
+footer {
+  margin-top: 64px;
+  color: #6e7781;
+  font-size: 14px;
+}
+
+/* 文章页 */
+.article h2 {
+  margin: 28px 0 12px;
+  font-size: 22px;
+}
+
+.article p {
+  margin: 12px 0;
+}
+
+.article ul {
+  margin: 12px 0 12px 24px;
+}
+
+.article code {
+  background: #f6f8fa;
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-size: 90%;
+}
+
+.back {
+  display: inline-block;
+  margin-top: 48px;
+  color: #0969da;
+  text-decoration: none;
+}
