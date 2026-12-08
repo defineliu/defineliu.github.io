@@ -19,14 +19,7 @@
 
     <p>P 不是"逻辑处理器"，它是一张执行 Go 代码的许可证，外加一个调度状态包。M 必须持有 P 才能跑 G，P 的个数就是 GOMAXPROCS，同时执行 Go 代码的线程数被它卡死——不卡的话 M 会膨胀，GC stop-the-world 要停的成本跟着 M 数量线性涨。本地队列、timers、mcache 都挂在 P 上：M 是内核线程，贵；P 是内存结构，可以随便移交。调度的家安在 P 上，M 就退化成可替换的苦力。</p>
 
-    <pre><code>runqhead uint32
-runqtail uint32
-runq     [256]guintptr
-runnext  guintptr      // runtime2.go:897 附近</code></pre>
-
-    <p>前三个是环形队列，写尾读头，acquire/release 原子操作配对（runqput，proc.go:7596），热路径不碰全局锁。</p>
-
-    <h2>整体长这样</h2>
+    <p>每个 P 里有三样东西：一个 256 格的环形队列 runq（runtime2.go:897 附近），写尾读头，读写之间用 acquire/release 原子操作配对，热路径不碰全局锁；一个特殊的格子 runnext；以及计数头尾的 runqhead / runqtail。</p>
 
     <figure style="margin:24px 0">
     <svg viewBox="0 0 760 370" style="width:100%;max-width:720px;display:block;font-family:-apple-system,'Segoe UI','Microsoft YaHei',sans-serif" xmlns="http://www.w3.org/2000/svg">
@@ -36,7 +29,6 @@ runnext  guintptr      // runtime2.go:897 附近</code></pre>
         </marker>
       </defs>
 
-      <!-- M 层 -->
       <g>
         <rect x="50" y="30" width="120" height="40" rx="6" fill="#f6f8fa" stroke="#d0d7de"/>
         <text x="110" y="55" text-anchor="middle" font-size="13" fill="#24292f">M₀（线程）</text>
@@ -46,7 +38,6 @@ runnext  guintptr      // runtime2.go:897 附近</code></pre>
         <text x="530" y="55" text-anchor="middle" font-size="13" fill="#24292f">M₂（线程）</text>
       </g>
 
-      <!-- M→P 连线 -->
       <g stroke="#0969da" stroke-width="1.5">
         <line x1="110" y1="70" x2="110" y2="118" marker-end="url(#ah)"/>
         <line x1="320" y1="70" x2="320" y2="118" marker-end="url(#ah)"/>
@@ -54,7 +45,6 @@ runnext  guintptr      // runtime2.go:897 附近</code></pre>
       </g>
       <text x="128" y="100" font-size="12" fill="#6e7781">M 必须持有 P 才能执行 G</text>
 
-      <!-- P 层 -->
       <g>
         <rect x="50" y="120" width="120" height="110" rx="6" fill="#fff" stroke="#d0d7de"/>
         <text x="110" y="142" text-anchor="middle" font-size="13" fill="#24292f">P₀</text>
@@ -78,7 +68,6 @@ runnext  guintptr      // runtime2.go:897 附近</code></pre>
         <text x="530" y="207" text-anchor="middle" font-size="12" fill="#24292f">runnext</text>
       </g>
 
-      <!-- 偷任务 -->
       <g stroke="#6e7781" stroke-width="1.2" stroke-dasharray="5 4">
         <line x1="172" y1="175" x2="256" y2="175" marker-end="url(#ah)"/>
         <line x1="382" y1="175" x2="466" y2="175" marker-end="url(#ah)"/>
@@ -86,7 +75,6 @@ runnext  guintptr      // runtime2.go:897 附近</code></pre>
       <text x="214" y="163" text-anchor="middle" font-size="12" fill="#6e7781">偷一半</text>
       <text x="424" y="163" text-anchor="middle" font-size="12" fill="#6e7781">偷一半</text>
 
-      <!-- 底部三个框 -->
       <g>
         <rect x="40" y="300" width="170" height="54" rx="6" fill="#f6f8fa" stroke="#d0d7de"/>
         <text x="125" y="322" text-anchor="middle" font-size="13" fill="#24292f">netpoller</text>
@@ -100,7 +88,6 @@ runnext  guintptr      // runtime2.go:897 附近</code></pre>
         <text x="625" y="340" text-anchor="middle" font-size="11" fill="#6e7781">独立线程，不需要 P</text>
       </g>
 
-      <!-- 本地 ⇄ 全局 -->
       <g stroke="#6e7781" stroke-width="1.2">
         <line x1="310" y1="230" x2="310" y2="296" marker-end="url(#ah)"/>
         <line x1="338" y1="300" x2="338" y2="234" marker-end="url(#ah)"/>
@@ -108,15 +95,12 @@ runnext  guintptr      // runtime2.go:897 附近</code></pre>
       <text x="298" y="270" text-anchor="end" font-size="12" fill="#6e7781">甩一半</text>
       <text x="350" y="270" font-size="12" fill="#6e7781">取一批</text>
 
-      <!-- netpoller → P0 -->
       <line x1="110" y1="300" x2="110" y2="236" stroke="#6e7781" stroke-width="1.2" marker-end="url(#ah)"/>
       <text x="122" y="272" font-size="12" fill="#6e7781">就绪的 G 回来</text>
 
-      <!-- sysmon → P2 -->
       <line x1="570" y1="300" x2="545" y2="236" stroke="#6e7781" stroke-width="1.2" stroke-dasharray="5 4" marker-end="url(#ah)"/>
       <text x="580" y="272" font-size="12" fill="#6e7781">巡检 / 抢占</text>
 
-      <!-- 图注 -->
       <text x="50" y="365" font-size="12" fill="#6e7781">G 在 P 的队列里流转；实线是常规路径，虚线是 sysmon 和偷窃。</text>
     </svg>
     </figure>
@@ -125,31 +109,25 @@ runnext  guintptr      // runtime2.go:897 附近</code></pre>
 
     <p>当前 G 唤醒了别的 G，被唤醒的这个不排队，进 runnext 槽位，下一个就跑它，继承当前时间片的剩余部分。互相唤醒的一组 G 被当成一个整体调度，省掉排到 256 格队尾的延迟。实现就一次 CAS：新 G 抢槽，被挤出来的旧 G 降级到队尾。</p>
 
-    <p>隐患：互相唤醒的两个 G 会一直霸占 runnext，其他 G 会不会饿死？答案在 runqput 开头：</p>
-
-    <pre><code>// If there is no sysmon, we must avoid runnext entirely
-// or risk starvation.
-if !haveSysmon &amp;&amp; next { next = false }</code></pre>
-
-    <p>runnext 的公平性不靠自己，靠 sysmon 的时间片抢占兜底——插队的 G 们共享同一个时间片，耗尽就收割。没有 sysmon 的环境（某些嵌入式配置），runtime 宁愿放弃这个优化。</p>
+    <p>隐患：互相唤醒的两个 G 会一直霸占 runnext，其他 G 会不会饿死？runtime 的回答写在 runqput（proc.go:7596）开头：只要所在环境没有 sysmon，runnext 就整个被禁用。换句话说，runnext 的公平性不靠自己，靠 sysmon 的时间片抢占兜底——插队的 G 们共享同一个时间片，耗尽就收割。没有 sysmon 的环境（某些嵌入式配置），宁可放弃这个优化。</p>
 
     <h2>满了就甩一半</h2>
 
-    <p>256 格塞满，runqputslow（proc.go:7642）把本地队列的一半加新来的一个，打包搬进全局队列：<code>var batch [len(pp.runq)/2 + 1]*g</code>。一次全局锁的代价摊给一批 G；全局队列里也得有存货，否则别的 P 偷不到活只能干等。</p>
+    <p>256 格塞满，runqputslow（proc.go:7642）把本地队列的一半加新来的一个，打包搬进全局队列。一次全局锁的代价摊给一批 G；全局队列里也得有存货，否则别的 P 偷不到活只能干等。</p>
 
     <h2>findRunnable</h2>
 
-    <p>schedule() 核心就一句 findRunnable()（proc.go:3450）。找不到活干的 P 按顺序试：GC 标记 worker（优先级在所有用户 G 之上，知道的人不多）→ 61 tick 强制检查一次全局队列（<code>pp.schedtick%61 == 0</code>，防一对互相唤醒的 G 把全局队列饿死；为什么是 61，源码没解释，我也没找到出处）→ 本地队列 → 全局队列按 <code>globrunqgetbatch(len/2)</code> 取一批 → 非阻塞 netpoll（同一时刻只许一个线程做，<code>sched.pollingNet.Swap(1)</code>）→ 偷：随机挑 P，从队头拿走一半（runqgrab，proc.go:7780），顺带考虑受害者的 runnext 和定时器 → 带超时的阻塞 netpoll → stopm 睡觉，有活由 wakep/startm 来叫。</p>
+    <p>schedule() 核心就一句 findRunnable()（proc.go:3450）。找不到活干的 P 按顺序试：GC 标记 worker（优先级在所有用户 G 之上，知道的人不多）；本地队列；全局队列——每 61 个调度 tick 还会强制检查一次全局队列，防一对互相唤醒的 G 把它饿死，为什么是 61，源码没解释，我也没找到出处；然后按本地队列剩余空间从全局取一批（不是取一个）；然后做一次非阻塞 netpoll，同一时刻只许一个线程做；再往后是偷——随机挑 P，从队头拿走一半（runqgrab，proc.go:7780），顺带考虑受害者的 runnext 和定时器；最后带超时的阻塞 netpoll，还不行就 stopm 睡觉，有活由 wakep/startm 来叫。</p>
 
     <h2>卡住的两种情况</h2>
 
     <p>G 陷进系统调用，M 跟着陷进去，P 被攥着。sysmon（proc.go:6595，跑在不需要 P 的独立线程上）巡检，retake（proc.go:6739）对系统调用中的 P：队列空、系统里还有闲置运力、停留没超 10ms——不抢，抢回来也是闲着；否则 handoffp 立刻移交。原 M 返回后在 exitsyscall 里重新抓 P，抓不到就睡。</p>
 
-    <p>G 纯计算跑很久：时间片 10ms（<code>forcePreemptNS</code>，proc.go:6737），超时打抢占标记，兑现方式是把 G 的栈溢出检查阈值改写成 stackPreempt——下次调用任何函数，栈检查必然触发，顺势切出去。<code>for {}</code> 这种不调用函数的死循环躲得过这一手，Go 1.14 用信号补了：signal_unix.go:74，<code>const sigPreempt = _SIGURG</code>，选型理由在异步抢占提案里，不凭记忆转述。</p>
+    <p>G 纯计算跑很久：时间片 10ms（forcePreemptNS，proc.go:6737），超时打抢占标记，兑现方式是把 G 的栈溢出检查阈值改写成 stackPreempt——下次调用任何函数，栈检查必然触发，顺势切出去。for 死循环这种不调用函数的代码躲得过这一手，Go 1.14 用信号补了：signal_unix.go:74 把 sigPreempt 定为 SIGURG，选型理由在异步抢占提案里，不凭记忆转述。</p>
 
     <h2>跑起来看</h2>
 
-    <p><code>GODEBUG=schedtrace=1000 ./your-program</code>，每秒一行快照，字段顺序对应 proc.go:7017 的 print：gomaxprocs、idleprocs、threads、spinningthreads、needspinning、idlethreads、全局队列长度、每个 P 本地队列长度。跑个几十个死循环 goroutine 的小程序，idleprocs 掉到 0、方括号里的数字开始变化——甩一半就在眼前发生。</p>
+    <p>给程序设环境变量 GODEBUG 为 schedtrace=1000，每秒输出一行调度器快照，字段顺序对应 proc.go:7017 的 print：gomaxprocs、idleprocs、threads、spinningthreads、needspinning、idlethreads、全局队列长度、每个 P 本地队列长度。跑个几十个死循环 goroutine 的小程序，看 idleprocs 掉到 0、方括号里的数字开始变化——甩一半就在眼前发生。</p>
 
     <p>行号基于 2026-12 的 Go master 分支，会漂移，函数名不会。数字都对着源码核过；没核到出处的（61、SIGURG 选型）在原地说了。参考：golang/go 的 proc.go / runtime2.go / signal_unix.go，Vyukov 设计文档，Go 1.14 release notes。</p>
 
