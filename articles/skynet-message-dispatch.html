@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>读 skynet 源码：消息是怎么被调度的</title>
+  <link rel="stylesheet" href="../style.css">
+</head>
+<body>
+  <main class="container article">
+    <header>
+      <h1>读 skynet 源码：消息是怎么被调度的</h1>
+      <p class="subtitle">2026-12-10</p>
+    </header>
+
+    <p>skynet 是云风开源的游戏服务端框架，用 C 写内核，用 Lua 写业务。它的并发模型和 Go 不太一样：没有语言级的 goroutine，而是把每个服务（actor）看成一条独立的串行队列，用一个固定线程池去"抢队列"来执行。这篇读的是本地仓库 skynet-src 目录下的源码（commit a2c00da，2026-11-24），行号都指到这个版本。</p>
+
+    <h2>线程分工：3 根辅助线程加 N 根 worker</h2>
+
+    <p>skynet_start.c 的 start()（约 165 行起）负责把线程拉起来，一共三类。前两根是固定开销：monitor 线程（skynet_start.c:95）和 timer 线程（skynet_start.c:131），第三根是 socket 线程（skynet_start.c:64）。然后按配置参数开 N 根 worker，全部跑同一个循环 thread_worker（skynet_start.c:153）。创建顺序写死在 209–227 行：monitor、timer、socket、worker×N。</p>
+
+    <p>worker 的主循环只有两件事：调 skynet_context_message_dispatch 尝试取活，取不到就 ++ m->sleep 然后 pthread_cond_wait 睡下去（skynet_start.c:170–175）。所以 worker 平时不是空转轮询的，这一点和 Go 调度器里"没有 G 就 stopm"的思路接近。</p>
+
+    <h2>两级队列：为什么不是一条全局队列</h2>
+
+    <p>消息的容器是两级结构。第一级是每个服务私有的 message_queue，第二级是一条全局单链表 global_queue（skynet_mq.c:32–37）。服务产生消息时走 skynet_context_push（skynet_server.c:225），先塞进目标服务的私有队列；如果这个队列不在全局链表里，就把它挂到全局链表尾部。worker 线程只从全局链表 pop 队列头，拿到某个服务的队列后开始逐条消费。</p>
+
+    <p>这样做的动机是锁的粒度。如果只有一条全局消息队列，所有 worker 每取一条消息都要抢同一把锁，push 和 pop 全部串行。skynet 把锁拆成两把：全局链表一把 spinlock（skynet_mq.c:34），每个私有队列各一把 spinlock（skynet_mq.c:28）。全局链表上的临界区只有链表头尾指针操作，几条指令就出来了；私有队列的锁一次只可能被一个 worker 持有，因为派发同一服务的 worker 全局只有一个。</p>
+
+    <p>保证"一个服务同时只被一个 worker 处理"的关键是 in_global 标志。它的注释写在 skynet_mq.c:18：这个标志是 1 表示队列在全局链表里，或者正在被派发——两种状态共用一个值。队列被 worker pop 出来之后，in_global 被清成 0，此时其他 worker 想给它发消息，会发现 in_global == 0 于是不重复挂全局链表（skynet_mq.c:203–204 的 skynet_mq_push）；而这个 worker 处理完把手上的队列放回全局链表时才恢复标志。相当于把"队列的所有权"当一个令牌用，服务因此天然串行，业务代码里不用加锁。</p>
+
+    <p>私有队列是个环形缓冲，初始 64 条（skynet_mq.c:14 的 DEFAULT_QUEUE_SIZE），满了按 2 倍扩容。长度一旦超过 1024（skynet_mq.c:19 的 MQ_OVERLOAD）就记录一次超载，worker 派发时取出记录打一条 "May overload" 的日志（skynet_server.c:321–323）。每次告警后阈值翻倍（skynet_mq.c:163–167），所以不会每条消息刷一次屏；队列清空后阈值重置回 1024。这只是告警，不丢消息也不阻塞发送方——skynet 的哲学是让上层用 timeout、队列服务这些机制自己背压。</p>
+
+    <h2>weight：worker 怎么决定一次吃多少</h2>
+
+    <p>派发函数 skynet_context_message_dispatch（skynet_server.c:293）带一个 weight 参数，含义写在 316–318 行：取到队列后先看长度 n，然后 n >>= weight，这就是本轮最多处理的消息条数。weight 表定义在 skynet_start.c:213–216，前 32 根线程的权重依次是：4 个 -1、4 个 0、8 个 1、8 个 2、8 个 3；超过 32 根全是 0。</p>
+
+    <p>换算一下：weight 为 -1 时跳过这个计算，n 保持 1，只处理一条；weight 为 0 处理整条队列；1 处理一半；2 处理四分之一；3 处理八分之一。为什么不统一处理完再走？因为不同服务的队列长度差异极大。如果某个服务的队列里压了几千条消息，一个 worker 一口气全吃完，其他排队的服务就要多等好几个完整的处理轮次。按比例限量，长队列不会被一次垄断，worker 会中途把手上的队列放回全局链表、再 pop 下一个队列（skynet_server.c:337–344 的逻辑：如果全局链表还有队列就交换，没有就把原队列留下继续处理）。这是一个相当朴素的公平性机制——不是按服务加权，纯粹靠"长队列一次只吃一小口"来近似公平。</p>
+
+    <h2>睡眠与唤醒：一个 2.5ms 的心跳</h2>
+
+    <p>worker 睡下去之后靠两个来源叫醒。一个是 socket 线程：每次 poll 完网络事件就调 wakeup(m, 0)（skynet_start.c:76），如果还有睡着的 worker 就 cond_signal 叫起一根。另一个是 timer 线程：每 2.5ms 醒一次（skynet_start.c:140 的 usleep(2500)），调 wakeup(m, m->count-1)（skynet_start.c:139），传进去的 busy 是 count-1，wakeup 里的判断（skynet_start.c:56–61）就变成"只要还有至少一根 worker 在睡就叫一根"。源码里注释说 spurious wakeup 无害，因为派发函数随时可以调。</p>
+
+    <p>这个 2.5ms 为什么要存在？socket 事件能叫醒 worker，但服务之间互发的纯内部消息不能——发送方 push 完消息如果所有 worker 都在睡，没人来消费。靠 timer 这个固定周期的心跳兜底，代价是内部消息最多延迟 2.5ms 才被捡起来。这是我的推断，源码里没有一段文字明说动机，但从 wakeup 只在 socket 线程和 timer 线程被调用（全文只有这两处，见 skynet_start.c:76 和 139）来看，心跳确实是内部消息被消费的唯一保障。</p>
+
+    <h2>monitor：没有抢占，只能事后报警</h2>
+
+    <p>actor 模型有个绕不开的问题：一个服务在回调里死循环或死锁，会永久占住一根 worker，而且框架不能把它打断——Lua 状态机跑在回调里，中途中断没法保证状态一致。skynet 的做法是不阻止、只检测。worker 每处理一条消息前后各调一次 skynet_monitor_trigger（skynet_server.c:325 和 333），把消息的 source 和 destination 记进 monitor，同时原子自增一个版本号。monitor 线程每 5 秒巡检一轮（skynet_start.c:95–112，sleep(1) 循环 5 次），对比每个 worker 的版本号，如果 5 秒纹丝不动，就给 destination 服务标记 endless 并打日志说 "maybe in an endless loop"（skynet_monitor.c:38–49）。</p>
+
+    <p>所以 skynet 对死循环的处理手段只有一条日志。这正是"单线程串行处理、无抢占"的代价：换来的是业务代码完全免锁，付出的是一根被卡住的线程谁也救不了。生产上一般配套两件事：把耗时的计算拆到独立服务里，让重活不占住调度线程；以及用 skynet 库里的 timeout 包装回调，避免依赖外部调用无限期挂起。</p>
+
+    <h2>handle：24 位编号加 8 位节点</h2>
+
+    <p>服务的标识是一个 32 位 handle：低 24 位是本节点内的编号（skynet_handle.h:7 的 HANDLE_MASK 0xffffff），高 8 位是 harbor id。worker 从全局队列拿到队列后，先用 skynet_handle_grab 把 handle 换回服务上下文指针（skynet_server.c:300），找不到说明服务已经销毁，整条队列作废丢弃（skynet_server.c:302–306）。跨节点通信走同一套 handle 空间，所以消息的目的地是本机还是远程对上层是透明的，由 skynet_isremote 在发送时区分。</p>
+
+    <p>24 位意味着单节点最多约 1677 万个 handle，对一台进程来说足够；8 位 harbor 是历史遗留的集群方案，单进程部署时 harbor 传 0 就行。</p>
+
+    <h2>定时器：一个五级时间轮</h2>
+
+    <p>timer 线程每 2.5ms 醒来不只是叫 worker，还调 skynet_updatetime（skynet_start.c:136）推进定时器。时间单位是厘秒（skynet_timer.c:226 的注释 centisecond: 1/100 second，gettime 用 CLOCK_MONOTONIC 除以一千万纳秒换算），所以 tick 精度是 10ms，而 timer 线程的唤醒周期只有 2.5ms——唤醒比 tick 密，靠差额补推保证不丢 tick。</p>
+
+    <p>结构是标准的分层时间轮（skynet_timer.c:17–21）：近端轮 TIME_NEAR 256 格，存未来 2.56 秒内的定时器；远端按 6 位一级、TIME_LEVEL 64 格分层，每往上一层精度粗 64 倍。timer 线程每次醒来调 skynet_updatetime，用 CLOCK_MONOTONIC 算出距离上次推进过了几个厘秒（skynet_timer.c:246–258），差额是多少 tick 就补推进几次，所以 timer 线程醒得比 tick 密没有副作用。为什么要分层而不是一个大数组？一个进程里同时挂着的定时器数量可以很大，但绝大多数集中在几秒内，256 格近端轮保证高频命中的查找是 O(1)，远端层级用少量内存换取任意长的超时表达。</p>
+
+    <h2>和 GMP 对照</h2>
+
+    <p>上一篇写过 Go 的 GMP。把两者放在一起看会清楚很多：goroutine 是"执行体抢 P"，skynet 是"队列抢线程"；Go 靠协作式让出加系统调用监控做到准抢占，skynet 干脆不做抢占，靠 monitor 事后报警；Go 的工作窃取保证负载均衡，skynet 用 weight 按比例限流近似公平。共同点也很一致：都在避免一个真正意义上的全局锁，都在"免锁的串行语义"和"调度的全局公平"之间找平衡。skynet 选了更极端的一头——串行语义绝对干净，公平性就粗糙一些。</p>
+
+    <h2>动手验证</h2>
+
+    <p>两点都能在源码之外看到痕迹。overload 告警和 endless loop 都是 skynet_error 直接打到 stderr 或日志服务的，给某个服务的回调里塞一个死循环，5 秒左右就能看到 "maybe in an endless loop"；把一个服务的队列灌满上千条慢消息，会看到 "May overload, message queue length = N"。weight 的效果可以在 examples/config.lua 里把 thread 数改成 4 以上再压测对比——4 根以下全是 -1 和 0 权重，8 根以上才会出现 1/2/3 的分档。</p>
+
+    <a class="back" href="../index.html">← 返回首页</a>
+  </main>
+</body>
+</html>
