@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Redis 五种数据结构：原理和常用命令</title>
+  <link rel="stylesheet" href="../style.css">
+</head>
+<body>
+  <main class="container article">
+    <header>
+      <h1>Redis 五种数据结构：原理和常用命令</h1>
+      <p class="subtitle">2026-12-11</p>
+    </header>
+
+    <p>Redis 对外提供五种数据类型：String、List、Hash、Set、ZSet。很多人把它当 Memcached 用，只碰 GET/SET，其实这五种结构各自对应一类业务问题，选对了类型，代码和内存都能省不少。</p>
+
+    <p>还有一个容易忽略的事实：每种类型底层不是只有一种实现。数据少的时候 Redis 用紧凑的方式存，省内存；数据多了自动换成查询快的方式。切换阈值都在配置文件里，可以调。理解了这一点，很多"为什么我的 Redis 突然变慢/变占内存"的问题就有答案了。</p>
+
+    <h2>String：自带长度的字符串</h2>
+
+    <p>底层不是 C 语言那种靠 \0 判断结尾的字符串，而是一个额外记了"当前长度"的结构。这带来三个实际好处：取长度不用遍历，是 O(1)；内容里出现什么字节都行，所以可以存 JSON、序列化后的图片；追加时预留一点空间，多次拼接不会反复扩容。</p>
+
+    <p>一个小优化：如果存的其实是整数，Redis 会直接按整数保存。所以 INCR 这类计数操作非常快，也省内存。</p>
+
+    <pre><code>SET user:name "tom"          # 设置
+GET user:name                # 读取 -&gt; "tom"
+SET counter 100
+INCR counter                 # 原子自增 -&gt; 101
+INCRBY counter 50            # -&gt; 151
+SET lock:order1 "worker1" EX 10 NX   # 不存在才设置，10 秒过期
+MSET k1 v1 k2 v2             # 批量设置
+SETEX captcha:123 300 "8888" # 设置并 300 秒后过期</code></pre>
+
+    <p>典型场景：缓存对象、计数器、分布式锁、带过期的验证码。加锁那句值得注意，SETNX 本身没有过期时间，锁忘了删就是死锁，所以现在都用 SET 加 EX NX 的组合写法。</p>
+
+    <h2>List：链表套小块</h2>
+
+    <p>List 的底层是一个折中产物。纯链表插入删除快，但每个节点都要额外的指针，内存开销大；纯紧凑数组省内存，但中间插入会牵动大片内存。Redis 的做法是：整体用双向链表串起来，但每个链表节点里装的是一段紧凑排列的元素，不是单个元素。链表负责快速定位，小块负责省内存。</p>
+
+    <p>顺带一提，早期版本里那个"紧凑小块"是压缩列表 ziplist，Redis 7.0 换成了改进版 listpack。旧结构里每个元素记着前一个元素的长度，插入可能引发一串连锁扩容；新结构只记自己的长度，这个问题就不存在了。</p>
+
+    <pre><code>LPUSH queue a b c            # 左侧入队 -&gt; [c, b, a]
+RPUSH queue d                # 右侧入队
+LPOP queue / RPOP queue      # 左侧出队 / 右侧出队
+BLPOP queue 5                # 阻塞式出队，最多等 5 秒
+LRANGE queue 0 -1            # 取全部
+LTRIM news 0 99              # 只保留前 100 条</code></pre>
+
+    <p>典型场景：消息队列，LPUSH 进 BRPOP 出，BRPOP 没消息时会阻塞等待，不用客户端轮询。另一个常见组合是 LPUSH 加 LRANGE 加 LTRIM，只保留最近 N 条动态。</p>
+
+    <h2>Hash：渐进式 rehash</h2>
+
+    <p>Hash 存的是字段级的键值对。数据少时所有字段和值紧凑地挤在一起，省内存，代价是查找要逐个比对；数据多时换成真正的哈希表，key 算出哈希值定位到桶，冲突的用链表串起来，查找 O(1)。</p>
+
+    <p>这个类型最值得理解的设计是渐进式 rehash。哈希表装满了要扩容，普通做法是一次性把所有数据搬到新表，但如果表里有几百万个 entry，这一次搬就会卡住整个 Redis。Redis 的办法是慢慢搬：每次对这个哈希表的读写操作，顺带搬一小部分，后台定时任务也搬一点。搬迁期间新旧两张表同时在用，读先查旧表再查新表，写只写新表。整个过程用户无感知，代价只是搬迁期间稍微慢一点、多占一份内存。</p>
+
+    <pre><code>HSET user:1001 name "tom" age 25 city "hangzhou"
+HGET user:1001 name              # -&gt; "tom"
+HMGET user:1001 name age         # 批量取
+HGETALL user:1001                # 取全部，大 hash 慎用
+HINCRBY user:1001 age 1          # 字段原子自增 -&gt; 26
+HEXISTS user:1001 city           # -&gt; 1
+HSCAN user:1001 0 MATCH "na*"    # 渐进遍历，代替 HGETALL</code></pre>
+
+    <p>典型场景：对象的字段级读写，比整块 JSON 序列化灵活，改一个字段不用读出整个对象；购物车也是经典用法，cart:用户ID 做 key，商品 ID 做字段，HINCRBY 加减数量。</p>
+
+    <h2>Set：去重和集合运算</h2>
+
+    <p>Set 无序、不重复。全是整数且数量不多时，用有序的整数数组存，查找靠二分；其他情况用普通哈希表，只借 key 的唯一性，value 不存东西。它的价值不在于存，而在于交集、并集、差集都是现成命令。</p>
+
+    <pre><code>SADD tags:post:1 "redis" "db" "nosql"
+SISMEMBER tags:post:1 "redis"       # 是否存在 -&gt; 1
+SCARD tags:post:1                   # 元素个数
+SPOP tags:post:1                    # 随机弹出一个
+SRANDMEMBER tags:post:1 3           # 随机取 3 个不弹出
+
+SADD tagA 1 2 3
+SADD tagB 2 3 4
+SINTER tagA tagB                    # 交集 -&gt; 2,3
+SUNION tagA tagB                    # 并集 -&gt; 1,2,3,4
+SDIFF tagA tagB                     # 差集 -&gt; 1</code></pre>
+
+    <p>典型场景：标签、抽奖（SPOP 或 SRANDMEMBER）、共同关注（把两人的关注列表 SINTER 一下）。去重计数数据量特别大的时候可以换 HyperLogLog，误差换内存。</p>
+
+    <h2>ZSet：跳表加哈希表</h2>
+
+    <p>五种结构里最复杂的一个。每个成员带一个分数，全集合按分数排好序。数据多时内部同时维护两个结构：一个哈希表负责"查某个成员的分数"，O(1)；一个跳表负责按分数排序和范围查询。</p>
+
+    <p>跳表可以理解为给有序链表加了多层快速通道。底层是完整的有序链表，往上走每层节点越来越稀疏；查找时从最高层开始大步跳着找，落到哪一层找不到再往下细找，平均 O(log N)。每个节点插入时随机决定自己出现在几层，所以不需要像红黑树那样旋转调整。为什么选跳表不选红黑树，作者 antirez 自己解释过：范围查询更直观，找到起点后沿底层链表顺序走就行，实现也简单得多。</p>
+
+    <p>至于为什么要同时维护一个哈希表：如果只有跳表，查"某个成员的分数"要 O(log N)；多花一份内存加个哈希表，就变成 O(1)。空间换时间，很直白的取舍。</p>
+
+    <pre><code>ZADD rank:game 100 "alice" 95 "bob" 88 "carol"
+ZSCORE rank:game "alice"                 # 查分数 -&gt; 100
+ZREVRANK rank:game "alice"               # 降序排名 -&gt; 0
+ZREVRANGE rank:game 0 9 WITHSCORES       # Top 10
+ZRANGEBYSCORE rank:game 80 100           # 分数在 80~100 的成员
+ZINCRBY rank:game 5 "bob"                # 加分
+ZREMRANGEBYSCORE rank:game 0 60          # 删掉低分/过期成员</code></pre>
+
+    <p>典型场景：排行榜，ZINCRBY 加分加 ZREVRANGE 取前 N 名。还有两个不那么显然的用法：延迟队列，分数存执行时间戳，到点用 ZRANGEBYSCORE 取任务；滑动窗口限流，分数存每次请求的时间戳，先删掉窗口外的再数个数。</p>
+
+    <h2>怎么记</h2>
+
+    <p>三个锚点。第一，数据少一律紧凑存，超限后自动换快结构，阈值都可在配置文件里调，所以同一类型在业务量小时和变大后的内存表现会差很远。第二，面试和排查最常挖的两个设计是 Hash 的渐进式 rehash 和 ZSet 的双结构。第三，需求里出现 TOP N、排名、按分数段查，第一反应是 ZSet，不用自己拿 List 排序。</p>
+
+    <p>文中提到的编码切换阈值（比如 hash-max-listpack-entries 默认 128）、跳表的层数上限等，都是 redis.conf 和 Redis 官方文档里可以直接核对的值；Redis 7.0 用 listpack 替换 ziplist 的变更可以查 7.0 的 release notes。</p>
+
+    <a class="back" href="../index.html">← 返回首页</a>
+  </main>
+</body>
+</html>
