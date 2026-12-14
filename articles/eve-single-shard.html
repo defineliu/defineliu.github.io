@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>EVE Online 为什么能只用一份宇宙</title>
+  <link rel="stylesheet" href="../style.css">
+</head>
+<body>
+  <main class="container article">
+    <header>
+      <h1>EVE Online 为什么能只用一份宇宙</h1>
+      <p class="subtitle">2026-12-14</p>
+    </header>
+
+    <p>EVE Online 是冰岛 CCP 2003 年上线的太空题材 MMORPG：玩家驾驶舰船在名为 New Eden 的星系群之间飞行、交易、开战，世界持久运转，不随一局结束重置。它做到了市面 MMO 基本没做到的事：全球玩家（国服除外）共用一份星图、一个市场、一张排行榜，在同一台集群上跑了二十多年，2013 年 5 月 5 日同时在线峰值 65,303 人，打破自家 2011 年 1 月 23 日 63,170 的纪录，峰值几乎全落在周日，订户 2011 年公布的数据超 35 万。这些数字在分服 MMO 里不稀奇，稀奇的是全部发生在同一份宇宙上。</p>
+
+    <p>我们一般说单服，指的是全体玩家挤在同一个区服里。EVE 就是这样——全球正式玩家都在 Tranquility 这一个区服上。CCP 另外跑着几套环境：国服 Serenity 是独立运营的另一份宇宙（代码同步、世界隔离，国服玩家同样全体在同一个区服）；Singularity 是公开测试服；Thunderdome 拿来办赛事。后两套是测试和赛事的独立部署，玩家平时进不去，它们的存在不影响“正式玩家全在一个服”这个事实。</p>
+
+    <p>EVE 是硬核订阅制小众游戏，日常在线就是一两万人的量级（2026-12-14 从 eve-offline.net 抓的实时值：Tranquility 19,904 人、Serenity 4,864 人），65,303 是 2013 年创下的同时在线纪录。它的架构故事不靠人多：几十万订户、几万并发、偶发万人同图，是三个不同的尺度。</p>
+
+    <p>架构上怎么切，EVE University Wiki 对 Tranquility 的定义原话说得很清楚：单一互联的持久世界，实践上被切分成 node，每个 node 是承载 New Eden 特定区域的独立硬件单元。</p>
+
+    <svg viewBox="0 0 660 190" width="100%" role="img" aria-label="EVE 架构示意：玩家经星门跳跃切换到不同 node 承载的星系，node 异步写回数据库">
+      <defs>
+        <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M0 0 L10 5 L0 10 z" fill="#9aa7b8"/>
+        </marker>
+      </defs>
+      <rect x="12" y="77" width="86" height="36" fill="none" stroke="#9aa7b8"/>
+      <text x="55" y="100" text-anchor="middle" font-size="14" fill="#444">玩家</text>
+      <path d="M98 88 C 150 88, 170 43, 238 43" fill="none" stroke="#9aa7b8" marker-end="url(#ar)"/>
+      <path d="M98 102 C 150 102, 170 147, 238 147" fill="none" stroke="#9aa7b8" marker-end="url(#ar)"/>
+      <text x="165" y="98" text-anchor="middle" font-size="12" fill="#777">星门跳跃</text>
+      <rect x="242" y="25" width="216" height="36" fill="none" stroke="#9aa7b8"/>
+      <text x="350" y="48" text-anchor="middle" font-size="14" fill="#444">星系 A（node 1）</text>
+      <rect x="242" y="129" width="216" height="36" fill="none" stroke="#9aa7b8"/>
+      <text x="350" y="152" text-anchor="middle" font-size="14" fill="#444">星系 B（node 2）</text>
+      <path d="M458 43 C 500 43, 510 88, 538 90" fill="none" stroke="#9aa7b8" marker-end="url(#ar)" stroke-dasharray="5 4"/>
+      <path d="M458 147 C 500 147, 510 102, 538 100" fill="none" stroke="#9aa7b8" marker-end="url(#ar)" stroke-dasharray="5 4"/>
+      <rect x="542" y="77" width="106" height="36" fill="none" stroke="#9aa7b8"/>
+      <text x="595" y="100" text-anchor="middle" font-size="14" fill="#444">数据库</text>
+      <text x="595" y="132" text-anchor="middle" font-size="12" fill="#777">异步写回</text>
+    </svg>
+
+    <ul>
+      <li>星系是模拟单元，舰船、建筑、NPC、轨道逻辑归所属 node 管；</li>
+      <li>玩家跨越星系边界只感到一次星门跳跃，感知不到换了一个 node；</li>
+      <li>星系数量大且绝大多数无人，负载天然长尾；</li>
+      <li>热门星系可在 node 间搬移削峰。</li>
+    </ul>
+
+    <p>热门星系可以在 node 之间搬移削峰，node 的模拟状态异步写回数据库——这两个细节来自 CCP 历年的技术演讲。</p>
+
+    <p>语言底座：客户端和服务器都用 Stackless Python 写。</p>
+
+    <p>别的 MMO 和 EVE 差在两处：切的粒度，和玩家察不察觉。魔兽世界按 realm 分服，同服内再用动态分线补刀；FF14 按 world 分再加数据中心分组；国产 MMO 靠区服加合服运营——切的都是“世界”，而且玩家看得见，你选哪个服就在哪个世界。EVE 切的是星系，一个星系连同里面的全部状态才是一个模拟片，切分完全藏进星门跳跃背后。所以 EVE 玩家体验到的是一份宇宙，架构上是一群星系级的模拟进程。</p>
+
+    <p>第一招是把切分粒度做细。分服 MMO 之所以要分，是扛不住全体玩家挤在一个世界；星系是天然的小片，绝大多数星系无人，负载长尾让每片都很轻，少数热点（交易枢纽、战争前线）靠 node 间搬移削峰。巧的地方在于切了却不让人察觉，跨星系跃迁在玩家眼里只是游戏的一部分。</p>
+
+    <p>第二招是用协程扛住单进程的并发密度。粒度切到星系只是减轻了单片负载，单个 node 上仍要同时推进大量玩家和 NPC 的逻辑。EVE 用 Stackless Python 的 tasklet 解决：微线程级的并发单元，不为每个任务配一条调用栈，一个进程内挂海量轻量任务。语言层的并发模型和架构层的切分是配套的，少一个都撑不住。</p>
+
+    <p>第三招是超载降速，不降正确性。空间上稀释并发管不了罕见事件：几千人挤进同一个星系开战，同一 grid 上负载随玩家数按 O(n²) 增长（EVE University Wiki 的注释），全速模拟必然压垮节点。CCP 2011-04-22 的开发者日志《Introducing Time Dilation (TiDi)》给出解法：node 过载时全 node 慢放，最深降到 10% 速度（游戏内 1 秒 = 现实 10 秒），通常要同一星系数千名飞行员才触底，界面悬停图标可看当前百分比。这一招我认为最巧：EVE 放弃了“不卡”这个目标，改追求“卡得公平”——降速不改变每个模拟 tick 的内容，只拉长 tick 之间的现实间隔，所有人在同一条慢时间线上开炮，公平保住，掉线避免。</p>
+
+    <p>第四招是经济时钟独立于战斗时钟。TiDi 还有一条容易漏看的规则：它不作用于服务器绝对时间，技能训练、工业制造、建筑维修的计时照常走，战斗区玩家的 UTC 和宇宙其余部分是同一个时钟。全服一个市场、一张排行，靠的是经济模拟确定运行；战斗负载再大，经济时钟一秒不能慢。战斗慢放和经济照常走两套时间，这是整套设计里收益最高的一处解耦。</p>
+
+    <p>这套架构也有代价：每天定点全集群停机维护一次（11:00 UTC），一份宇宙一个集群，维护全宇宙一起停，分服则可以各区服错开。其余代价：万人同屏靠降速兜底，TiDi 是掩体，O(n²) 是根子；星系边界是隐含的串行化点，每次跃迁有底层代价。</p>
+
+    <a class="back" href="../index.html">← 返回首页</a>
+  </main>
+</body>
+</html>
